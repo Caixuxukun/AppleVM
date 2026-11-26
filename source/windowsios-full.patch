@@ -3824,10 +3824,84 @@ index 81bd3e6..882f825 100644
      uint32_t ged_events;
      void (*poll)(void);
 diff --git a/devices/xhci.c b/devices/xhci.c
-index 5201e90..3540923 100644
+index 5201e90..1c715ef 100644
 --- a/devices/xhci.c
 +++ b/devices/xhci.c
-@@ -337,6 +337,14 @@ static int control(HvXhci *x, HvXhciSlot *sl, const uint8_t setup[8], uint8_t *o
+@@ -76,10 +76,19 @@ static const uint8_t kbd_config_desc[34] = {
+      byte 3..4: Y (0..32767, absolute)
+      byte 5: Wheel (-127..127, relative)
+ */
++/* Five parallel contacts. Tip, contact ID, and X/Y occupy six bytes per finger.
++   Physical units are hundredths of an inch on the virtual digitizer surface. */
++#define FINGER_FIELDS \
++    0x05,0x0d,0x09,0x22,0xa1,0x02,0xa4, \
++    0x15,0,0x25,1,0x75,1,0x95,1,0x09,0x42,0x81,2, \
++    0x75,7,0x81,3,0x75,8,0x25,5,0x09,0x51,0x81,2, \
++    0x05,1,0x26,0xff,0x7f,0x35,0,0x46,0xe8,3,0x55,0x0e,0x65,0x13, \
++    0x75,16,0x09,0x30,0x81,2,0x46,0xee,2,0x09,0x31,0x81,2,0xb4,0xc0
+ static const uint8_t tab_report_desc[] = {
+     0x05, 0x01,             /* Usage Page (Generic Desktop) */
+     0x09, 0x02,             /* Usage (Mouse) */
+     0xa1, 0x01,             /* Collection (Application) */
++    0x85, 1,                /* Mouse input report ID */
+     0x09, 0x01,             /*   Usage (Pointer) */
+     0xa1, 0x00,             /*   Collection (Physical) */
+     0x05, 0x09,             /*     Usage Page (Button) */
+@@ -109,19 +118,24 @@ static const uint8_t tab_report_desc[] = {
+     0x81, 0x06,             /*     Input (Data,Var,Rel) */
+     0xc0,                   /*   End Collection */
+     0xc0,                   /* End Collection */
++    0x05,0x0d,0x09,0x04,0xa1,1,0x85,2,
++    FINGER_FIELDS,FINGER_FIELDS,FINGER_FIELDS,FINGER_FIELDS,FINGER_FIELDS,
++    0x05,0x0d,0x09,0x54,0x15,0,0x25,5,0x75,8,0x95,1,0x81,2,
++    0xa4,0x09,0x56,0x27,0xff,0xff,0,0,0x75,16,0x55,0x0c,0x66,1,0x10,0x81,2,0xb4,
++    0x85,3,0x09,0x55,0xb1,2,0xc0,
+ };
+ 
+ static const uint8_t tab_device_desc[18] = {
+     18, 1, 0x00, 0x02, 0, 0, 0, 64,
+-    0x27, 0x06, 0x01, 0x00, /* QEMU USB Tablet (0627:0001) */
++    0x27, 0x06, 0xa1, 0x10, /* Composite virtual mouse and touchscreen */
+     0x00, 0x01, 1, 4, 5, 1,
+ };
+ 
+ static const uint8_t tab_config_desc[34] = {
+     9, 2, 34, 0, 1, 1, 0, 0xa0, 50,
+     9, 4, 0, 0, 1, 3, 0, 0, 0,                                    /* HID, non-boot report protocol */
+-    9, 0x21, 0x01, 0x01, 0, 1, 0x22, sizeof tab_report_desc, 0,
+-    7, 5, 0x81, 3, 8, 0, 1,                                       /* EP1 IN, 8 bytes max, 1 ms */
++    9, 0x21, 0x01, 0x01, 0, 1, 0x22, sizeof tab_report_desc & 255, sizeof tab_report_desc >> 8,
++    7, 5, 0x81, 3, 64, 0, 1,                                      /* EP1 IN, 64 bytes max, 1 ms */
+ };
+ 
+ static const char *const strings[] = {
+@@ -129,7 +143,7 @@ static const char *const strings[] = {
+     "WindowsiOS",
+     "WindowsiOS USB Keyboard",
+     "KBD01",
+-    "WindowsiOS USB Tablet",
++    "AppleVM Mouse and Multi-touch Screen",
+     "TAB01",
+ };
+ 
+@@ -312,7 +326,15 @@ static int control(HvXhci *x, HvXhciSlot *sl, const uint8_t setup[8], uint8_t *o
+         tmp[0] = 0;
+         src = tmp, len = 1;
+     } else if (type == 0xa1 && req == 1) { /* GET_REPORT */
+-        if (is_tab) src = x->tab_state, len = 6;
++        if (is_tab) {
++            memset(tmp, 0, sizeof tmp);
++            if (value == 0x0303) { tmp[0] = 3; tmp[1] = HV_TOUCH_POINTS; len = 2; }
++            else if (value == 0x0102) { tmp[0] = 2; len = 34; }
++            else if (value == 0x0101 || value == 0x0100) {
++                tmp[0] = 1; memcpy(tmp + 1, x->tab_state, 6); len = 7;
++            } else return -1;
++            src = tmp;
++        }
+         else src = x->state, len = 8;
+     } else if (type == 0xa1 && req == 2) { /* GET_IDLE */
+         tmp[0] = sl->idle;
+@@ -337,12 +359,20 @@ static int control(HvXhci *x, HvXhciSlot *sl, const uint8_t setup[8], uint8_t *o
      return len;
  }
  
@@ -3842,7 +3916,14 @@ index 5201e90..3540923 100644
  static void run_ep0(HvXhci *x, int slot) {
      HvXhciSlot *sl = &x->slots[slot];
      HvXhciRing *r = &sl->ep[1];
-@@ -368,6 +376,7 @@ static void run_ep0(HvXhci *x, int slot) {
+     uint32_t trb[4];
+     uint64_t at;
+-    uint8_t setup[8], reply[256];
++    uint8_t setup[8], reply[1024];
+     int reply_len = 0, reply_off = 0, stalled = 0, td_short = 0;
+     uint32_t edtla = 0;
+     while (ring_peek(x, r, trb, &at)) {
+@@ -368,6 +398,7 @@ static void run_ep0(HvXhci *x, int slot) {
              if (stalled) {
                  if (xlog()) fprintf(stderr, "xhci port %d: EP0 STALL on DATA want=%u\n", sl->port, want);
                  transfer_event(x, at, CC_STALL, want, slot, 1);
@@ -3850,7 +3931,7 @@ index 5201e90..3540923 100644
                  set_ep_state(x, slot, 1, 2); /* EP_STATE_HALTED */
                  sl->ep_running[1] = 0;
                  return;
-@@ -402,6 +411,7 @@ static void run_ep0(HvXhci *x, int slot) {
+@@ -402,6 +433,7 @@ static void run_ep0(HvXhci *x, int slot) {
              if (stalled) {
                  if (xlog()) fprintf(stderr, "xhci port %d: EP0 STALL on STATUS\n", sl->port);
                  transfer_event(x, at, CC_STALL, 0, slot, 1);
@@ -3858,6 +3939,100 @@ index 5201e90..3540923 100644
                  set_ep_state(x, slot, 1, 2); /* EP_STATE_HALTED */
                  sl->ep_running[1] = 0;
                  return;
+@@ -471,6 +503,39 @@ static int deliver_hid_in(HvXhci *x, int slot, const uint8_t *report, uint32_t r
+     return 0;
+ }
+ 
++/* Include lifts at their last delivered coordinates and pack valid contacts first. */
++static void touch_report(uint8_t out[34], const HvTouchFrame *last, const HvTouchFrame *next) {
++    memset(out, 0, 34);
++    out[0] = 2;
++    for (unsigned i = 0; i < HV_TOUCH_POINTS; ++i) {
++        unsigned bit = 1u << i;
++        if (!((last->mask | next->mask) & bit)) continue;
++        unsigned j = out[31]++;
++        uint8_t *p = out + 1 + j * 6;
++        const HvTouchFrame *pos = (next->mask & bit) ? next : last;
++        p[0] = !!(next->mask & bit); p[1] = (uint8_t)(i + 1);
++        p[2] = pos->x[i]; p[3] = pos->x[i] >> 8;
++        p[4] = pos->y[i]; p[5] = pos->y[i] >> 8;
++    }
++    out[32] = next->time; out[33] = next->time >> 8;
++}
++
++void hv_xhci_touch(HvXhci *x, const HvTouchFrame *frame) {
++    if (!x) return;
++    pthread_mutex_lock(&x->mu);
++    uint32_t n = x->touch_tail - x->touch_head;
++    if (n >= 2 && x->touch_queue[(x->touch_tail-1) % HV_XHCI_REPORTS].mask == frame->mask &&
++        x->touch_queue[(x->touch_tail-2) % HV_XHCI_REPORTS].mask == frame->mask) {
++        --x->touch_tail; /* A newer move may replace a queued move, never a transition. */
++    } else if (n == HV_XHCI_REPORTS) {
++        x->touch_tail = x->touch_head;
++        x->touch_queue[x->touch_tail++ % HV_XHCI_REPORTS] = (HvTouchFrame){.time = frame->time};
++    }
++    x->touch_queue[x->touch_tail++ % HV_XHCI_REPORTS] = *frame;
++    pthread_mutex_unlock(&x->mu);
++    hv_machine_wake(x->m);
++}
++
+ static void run_ep_in(HvXhci *x) {
+     pthread_mutex_lock(&x->mu);
+     /* Port 1: Keyboard */
+@@ -490,12 +555,23 @@ static void run_ep_in(HvXhci *x) {
+         int slot = x->tab_slot;
+         while (x->thead != x->ttail) {
+             const uint8_t *rep = x->tab_reports[x->thead % HV_XHCI_REPORTS];
+-            if (!deliver_hid_in(x, slot, rep, 6)) break;
++            uint8_t mouse[7] = {1};
++            memcpy(mouse + 1, rep, 6);
++            if (!deliver_hid_in(x, slot, mouse, sizeof mouse)) break;
+             x->thead++;
+             x->delivered++;
+             if (xlog() && x->delivered <= 24)
+                 fprintf(stderr, "xhci: delivered tab report #%llu (btn=%02x)\n", (unsigned long long)x->delivered, rep[0]);
+         }
++        while (x->touch_head != x->touch_tail) {
++            HvTouchFrame *next = &x->touch_queue[x->touch_head % HV_XHCI_REPORTS];
++            uint8_t report[34];
++            touch_report(report, &x->touch_last, next);
++            if (!deliver_hid_in(x, slot, report, sizeof report)) break;
++            x->touch_last = *next;
++            ++x->touch_head;
++            ++x->delivered;
++        }
+     }
+     pthread_mutex_unlock(&x->mu);
+ }
+@@ -727,6 +803,10 @@ static void reset(HvXhci *x) {
+     memset(x->slots, 0, sizeof x->slots);
+     x->kbd_slot = 0;
+     x->tab_slot = 0;
++    pthread_mutex_lock(&x->mu);
++    x->touch_head = x->touch_tail = 0;
++    memset(&x->touch_last, 0, sizeof x->touch_last);
++    pthread_mutex_unlock(&x->mu);
+     ports_connect_init(x);
+     update_irq(x);
+ }
+@@ -975,12 +1055,16 @@ void hv_xhci_key_linux(HvXhci *x, uint16_t code, int down) {
+ }
+ 
+ void hv_xhci_poll(HvXhci *x) {
+-    if (!x || (x->rhead == x->rtail && x->thead == x->ttail)) return;
++    if (!x || (x->rhead == x->rtail && x->thead == x->ttail &&
++               x->touch_head == x->touch_tail)) return;
+     run_ep_in(x);
+ }
+ 
+ HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus) {
+     HvXhci *x = calloc(1, sizeof *x);
++#ifdef AVM_RELEASE_BRIDGE
++    x->poll_callback = hv_xhci_poll;
++#endif
+     x->m = m;
+     pthread_mutex_init(&x->mu, NULL);
+     hv_pci_init(&x->pci, 0x1b36, 0x000d, 0x0c033000u, 0x1af4, 0x1100);
 diff --git a/host/main_mac.m b/host/main_mac.m
 index 856f5a4..e21ac9c 100644
 --- a/host/main_mac.m
@@ -14630,7 +14805,7 @@ index 4b925e4..afa0cd4 100644
              vm.launchGuestPaint()
          case .taskManager:
 diff --git a/ios/Sources/MetalDisplayView.swift b/ios/Sources/MetalDisplayView.swift
-index 58d4ef0..c943006 100644
+index 58d4ef0..6367550 100644
 --- a/ios/Sources/MetalDisplayView.swift
 +++ b/ios/Sources/MetalDisplayView.swift
 @@ -4,19 +4,52 @@ import QuartzCore
@@ -14799,7 +14974,7 @@ index 58d4ef0..c943006 100644
 +            let (nx, ny) = normalizedPoint(for: t.location(in: self))
 +            pointerButtons = (event?.buttonMask.contains(.secondary) ?? false) ? 2 : 1
 +            PointerController.shared.moveAbsolute(x: nx, y: ny, extraButtons: pointerButtons)
-         }
++        }
 +        let newFingers = touches.filter { $0.type != .indirectPointer }
 +        guard !newFingers.isEmpty else { return }
 +
@@ -14822,7 +14997,7 @@ index 58d4ef0..c943006 100644
 +                PointerController.shared.setHeldButton(1, down: true)
 +            }
 +            scheduleLongPress()
-+        }
+         }
 +        fingers.append(contentsOf: newFingers)
 +        maxFingers = max(maxFingers, fingers.count)
 +        if fingers.count > 1 { cancelLongPress() }
@@ -15142,7 +15317,7 @@ index 58d4ef0..c943006 100644
      }
  
      static func asciiToHID(_ ch: Character) -> (UInt8, Bool)? {
-@@ -313,28 +472,163 @@ final class MetalCanvasUIView: UIView, UIKeyInput {
+@@ -313,29 +472,159 @@ final class MetalCanvasUIView: UIView, UIKeyInput {
      }
  }
  
@@ -15306,14 +15481,13 @@ index 58d4ef0..c943006 100644
 +        uiView.hardwareKeyboard = hardwareKeyboard
          uiView.onThreeFingerTap = onThreeFingerTap
 -        if keyboardVisible && !uiView.isFirstResponder {
-+        let wantsFocus = focusAllowed && (keyboardVisible || hardwareKeyboard)
-+        if wantsFocus && !uiView.isFirstResponder {
-             DispatchQueue.main.async { _ = uiView.becomeFirstResponder() }
+-            DispatchQueue.main.async { _ = uiView.becomeFirstResponder() }
 -        } else if !keyboardVisible && uiView.isFirstResponder {
-+        } else if !wantsFocus && uiView.isFirstResponder {
-             DispatchQueue.main.async { _ = uiView.resignFirstResponder() }
-         }
+-            DispatchQueue.main.async { _ = uiView.resignFirstResponder() }
+-        }
++        AVMSetKeyboardRequested(uiView, focusAllowed && keyboardVisible)
      }
+ }
 diff --git a/ios/Sources/Native/winios_bridge.h b/ios/Sources/Native/winios_bridge.h
 index 1fa0fdd..8f7fdd1 100644
 --- a/ios/Sources/Native/winios_bridge.h
@@ -16140,10 +16314,10 @@ index 2188cd2..a147e5d 100644
  size_t winios_available_memory_bytes(void);
  
 diff --git a/ios/Sources/SessionView.swift b/ios/Sources/SessionView.swift
-index c7f4b5d..c03eafd 100644
+index c7f4b5d..9b8d792 100644
 --- a/ios/Sources/SessionView.swift
 +++ b/ios/Sources/SessionView.swift
-@@ -1,664 +1,658 @@
+@@ -1,664 +1,657 @@
  // SPDX-License-Identifier: GPL-2.0-or-later
  import SwiftUI
  import UIKit
@@ -16320,10 +16494,24 @@ index c7f4b5d..c03eafd 100644
 +    private var toolbar: some View {
 +        if vm.controlBarVisible {
 +            HStack(spacing: 2) {
-+                if !vm.hardwareKeyboard { // with a hardware keyboard attached there is nothing to bring up
-+                    barButton(vm.systemKeyboardVisible ? "keyboard.fill" : "keyboard", L("键盘", "Keyboard"),
-+                              active: vm.systemKeyboardVisible) {
-+                        vm.systemKeyboardVisible.toggle()
++                barButton(vm.systemKeyboardVisible ? "keyboard.fill" : "keyboard", L("键盘", "Keyboard"),
++                          active: vm.systemKeyboardVisible) {
++                    vm.systemKeyboardVisible.toggle()
++                    AVMToolbarKeyboard(vm.systemKeyboardVisible)
++                }
++                barButton(vm.directTouch ? "hand.point.up.left.fill" : "rectangle.and.hand.point.up.left",
++                          vm.directTouch ? L("多点触控", "Multi-touch") : L("触控板", "Trackpad"),
++                          active: vm.directTouch) {
++                    vm.directTouch.toggle()
++                }
++                barButton("square.grid.2x2.fill", L("Win 键", "Windows key")) {
++                    WinIOSBridge.shared.sendWindowsKey()
++                }
++                if !vm.isLinux { // runs through the Windows-side helper
++                    Menu {
++                        Button("Claude Code", systemImage: "terminal") { vm.installClaudeCode() }
++                    } label: {
++                        barIcon("sparkles", active: false)
                      }
 -                    .frame(height: topCameraBezel)
 -
@@ -16371,21 +16559,6 @@ index c7f4b5d..c03eafd 100644
 -                            .buttonStyle(.plain)
 -                        }
 -                        .padding(.horizontal, 10)
-+                }
-+                barButton(vm.directTouch ? "hand.point.up.left.fill" : "rectangle.and.hand.point.up.left",
-+                          vm.directTouch ? L("直接触摸", "Direct touch") : L("触控板", "Trackpad"),
-+                          active: vm.directTouch) {
-+                    vm.directTouch.toggle()
-+                }
-+                barButton("square.grid.2x2.fill", L("Win 键", "Windows key")) {
-+                    WinIOSBridge.shared.sendWindowsKey()
-+                }
-+                if !vm.isLinux { // runs through the Windows-side helper
-+                    Menu {
-+                        Button("Claude Code", systemImage: "terminal") { vm.installClaudeCode() }
-+                    } label: {
-+                        barIcon("sparkles", active: false)
-+                    }
 +                    .accessibilityLabel(L("安装工具", "Install tools"))
 +                }
 +                Menu {
@@ -16394,21 +16567,22 @@ index c7f4b5d..c03eafd 100644
 +                        Button(L("任务管理器", "Task Manager"), systemImage: "waveform.path.ecg") { vm.sendTaskManager() }
 +                        Button("Alt + Tab", systemImage: "rectangle.on.rectangle") { WinIOSBridge.shared.sendAltTab() }
 +                        Button("Esc", systemImage: "escape") { WinIOSBridge.shared.sendEscape() }
-+                    }
+                     }
+-                    .frame(height: 15)
 +                    Section {
 +                        Button(L("设置", "Settings"), systemImage: "gearshape") { vm.showSettings = true }
 +                        Button(L("电源…", "Power…"), systemImage: "power") { showPowerConfirm = true }
-                     }
--                    .frame(height: 15)
++                    }
 +                } label: {
 +                    barIcon("ellipsis.circle", active: false)
-                 }
++                }
 +                .accessibilityLabel(L("更多", "More"))
 +                Divider().frame(height: 20).padding(.horizontal, 2)
 +                barButton("chevron.up", L("收起工具栏", "Hide toolbar")) {
 +                    withAnimation(.snappy(duration: 0.2)) { vm.controlBarVisible = false }
-+                }
-+            }
+                 }
+             }
+-            .frame(width: totalW, height: lidH)
 +            .padding(.horizontal, 6)
 +            .padding(.vertical, 4)
 +            .background(.ultraThinMaterial, in: Capsule())
@@ -16425,8 +16599,7 @@ index c7f4b5d..c03eafd 100644
 +                    .frame(width: 44, height: 18)
 +                    .background(.ultraThinMaterial, in: Capsule())
 +                    .contentShape(Rectangle().inset(by: -10))
-             }
--            .frame(width: totalW, height: lidH)
++            }
 +            .accessibilityLabel(L("显示工具栏", "Show toolbar"))
 +            .opacity(0.7)
 +        }
@@ -17051,15 +17224,15 @@ index c7f4b5d..c03eafd 100644
 +                Section {
 +                    Picker(L("触摸屏幕时", "Touching the screen"), selection: $vm.directTouch) {
 +                        Text(L("触控板", "Trackpad")).tag(false)
-+                        Text(L("直接触摸", "Direct touch")).tag(true)
++                        Text(L("多点触控", "Multi-touch")).tag(true)
 +                    }
 +                    .pickerStyle(.segmented)
 +                } header: {
 +                    Text(L("触控", "Touch"))
 +                } footer: {
 +                    Text(vm.directTouch
-+                        ? L("轻点 = 在手指位置左键 · 双指轻点或长按 = 右键 · 单指拖动 = 拖拽 · 双指滑动 = 滚动 · 三指轻点 = 显示/隐藏工具栏",
-+                            "Tap = left click where you touch · Two-finger tap or long press = right click · Drag = drag · Two-finger slide = scroll · Three-finger tap = toolbar")
++                        ? L("最多五指直接触控 Windows。可在支持的应用中双指缩放；关闭后恢复触控板。",
++                            "Use up to five fingers directly in Windows. Pinch to zoom in supported apps. Turn off to use the trackpad.")
 +                        : L("单指滑动 = 移动光标 · 单指轻点 = 左键 · 双指轻点 = 右键 · 双指滑动 = 滚动 · 轻点后立刻按住拖动（或长按后拖动）= 拖拽 · 三指轻点 = 显示/隐藏工具栏",
 +                            "Slide = move pointer · Tap = left click · Two-finger tap = right click · Two-finger slide = scroll · Tap then hold and move (or long press, then move) = drag · Three-finger tap = toolbar"))
                  }
@@ -17370,7 +17543,7 @@ index c7f4b5d..c03eafd 100644
      }
  }
 diff --git a/ios/Sources/VMViewModel.swift b/ios/Sources/VMViewModel.swift
-index 0028075..cf0b26c 100644
+index 0028075..2b4a08a 100644
 --- a/ios/Sources/VMViewModel.swift
 +++ b/ios/Sources/VMViewModel.swift
 @@ -2,6 +2,7 @@
@@ -17388,7 +17561,7 @@ index 0028075..cf0b26c 100644
 +    @Published var hiDPIDisplay: Bool = WinIOSBridge.shared.hiDPIDisplay
 +
 +    // MARK: Settings shown in the app
-+    /// false: the screen works like a trackpad. true: taps land where the finger is.
++    /// false: the screen works like a trackpad. true: send up to five independent touchscreen contacts to the guest.
 +    @Published var directTouch: Bool = UserDefaults.standard.bool(forKey: "winios.directTouch") {
 +        didSet { UserDefaults.standard.set(directTouch, forKey: "winios.directTouch") }
 +    }
@@ -20031,3 +20204,566 @@ index 0000000..a975c09
 +shot)
 +    echo 1 > "$D/req"; push "$D/req" Documents/screenshot.request; sleep 11; pull Documents/latest_screen.png "$2"; echo "$D/$2" ;;
 +esac
+diff --git a/ios/Sources/Native/WindowsiOS-Bridging-Header.h b/ios/Sources/Native/WindowsiOS-Bridging-Header.h
+index be57bf5..f81e8e8 100644
+--- a/ios/Sources/Native/WindowsiOS-Bridging-Header.h
++++ b/ios/Sources/Native/WindowsiOS-Bridging-Header.h
+@@ -1,3 +1,7 @@
+ /* SPDX-License-Identifier: GPL-2.0-or-later */
+ #import "winios_bridge.h"
+ #include "winios_jit.h"
++
++void AVMSetKeyboardRequested(id canvas, BOOL visible);
++
++void AVMToolbarKeyboard(BOOL visible);
+diff --git a/devices/xhci.h b/devices/xhci.h
+index a562a5d..9f5c5cd 100644
+--- a/devices/xhci.h
++++ b/devices/xhci.h
+@@ -30,6 +30,11 @@ typedef struct HvXhciSlot {
+     int ep_running[HV_XHCI_EPS];
+ } HvXhciSlot;
+ 
++#define HV_TOUCH_POINTS 5
++typedef struct HvTouchFrame {
++    uint8_t mask;
++    uint16_t time, x[HV_TOUCH_POINTS], y[HV_TOUCH_POINTS];
++} HvTouchFrame;
+ typedef struct HvXhci {
+     HvPciDev pci;
+     HvMachine *m;
+@@ -63,6 +68,11 @@ typedef struct HvXhci {
+     uint8_t tab_state[6];
+ 
+     uint64_t delivered;
++#ifdef AVM_RELEASE_BRIDGE
++    void (*poll_callback)(struct HvXhci *);
++#endif
++    HvTouchFrame touch_queue[HV_XHCI_REPORTS], touch_last;
++    _Atomic uint32_t touch_head, touch_tail;
+ } HvXhci;
+ 
+ HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus);
+@@ -73,6 +83,7 @@ void hv_xhci_key_linux(HvXhci *x, uint16_t code, int down);
+ /* Any thread: USB HID Absolute Tablet event (x, y in 0..32767; buttons bit0=L, bit1=R, bit2=M; wheel -127..127). */
+ void hv_xhci_tablet(HvXhci *x, int abs_x, int abs_y, uint8_t buttons, int8_t wheel);
+ /* CPU thread: hand waiting keyboard & tablet reports to the guest. */
++void hv_xhci_touch(HvXhci *x, const HvTouchFrame *frame);
+ void hv_xhci_poll(HvXhci *x);
+ 
+ #endif
+diff --git a/ios/Sources/Native/AVMKeyboard.m b/ios/Sources/Native/AVMKeyboard.m
+new file mode 100644
+index 0000000..bad6246
+--- /dev/null
++++ b/ios/Sources/Native/AVMKeyboard.m
+@@ -0,0 +1,402 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#import <UIKit/UIKit.h>
++#import <objc/runtime.h>
++
++// A real UIKit text field provides the system text-input session for the Metal canvas.
++// The canvas keeps ownership of HID translation, modifier state and its accessory row.
++#import <GameController/GameController.h>
++#import "winios_bridge.h"
++
++static __weak UIView *sessionCanvas;
++static GCKeyboardInput *attachedInput;
++static NSMutableIndexSet *heldKeys;
++static WinIOSBridge *vmBridge(void) {
++    return [(Class)NSClassFromString(@"WinIOSBridge") shared];
++}
++
++static void releaseHardware(void) {
++    [heldKeys enumerateIndexesUsingBlock:^(NSUInteger key, BOOL *stop) {
++        [vmBridge() sendKeyHid:(uint8_t)key down:NO];
++    }];
++    [heldKeys removeAllIndexes];
++}
++
++static BOOL canRouteHardware(void) {
++    UIView *canvas = sessionCanvas;
++    UIWindow *window = canvas.window;
++    if (!window.isKeyWindow || window.windowScene.activationState != UISceneActivationStateForegroundActive ||
++        !vmBridge().isVMRunning) return NO;
++    for (UIViewController *vc = window.rootViewController.presentedViewController; vc; vc = vc.presentedViewController) {
++        if (![canvas isDescendantOfView:vc.view]) return NO;
++    }
++    return YES;
++}
++
++static NSDictionary<NSNumber *, NSNumber *> *hardwareUsageMap(void) {
++    static NSDictionary *map;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ map = @{
++        @(GCKeyCodeKeyA): @0x04,
++        @(GCKeyCodeKeyB): @0x05,
++        @(GCKeyCodeKeyC): @0x06,
++        @(GCKeyCodeKeyD): @0x07,
++        @(GCKeyCodeKeyE): @0x08,
++        @(GCKeyCodeKeyF): @0x09,
++        @(GCKeyCodeKeyG): @0x0a,
++        @(GCKeyCodeKeyH): @0x0b,
++        @(GCKeyCodeKeyI): @0x0c,
++        @(GCKeyCodeKeyJ): @0x0d,
++        @(GCKeyCodeKeyK): @0x0e,
++        @(GCKeyCodeKeyL): @0x0f,
++        @(GCKeyCodeKeyM): @0x10,
++        @(GCKeyCodeKeyN): @0x11,
++        @(GCKeyCodeKeyO): @0x12,
++        @(GCKeyCodeKeyP): @0x13,
++        @(GCKeyCodeKeyQ): @0x14,
++        @(GCKeyCodeKeyR): @0x15,
++        @(GCKeyCodeKeyS): @0x16,
++        @(GCKeyCodeKeyT): @0x17,
++        @(GCKeyCodeKeyU): @0x18,
++        @(GCKeyCodeKeyV): @0x19,
++        @(GCKeyCodeKeyW): @0x1a,
++        @(GCKeyCodeKeyX): @0x1b,
++        @(GCKeyCodeKeyY): @0x1c,
++        @(GCKeyCodeKeyZ): @0x1d,
++        @(GCKeyCodeOne): @0x1e,
++        @(GCKeyCodeTwo): @0x1f,
++        @(GCKeyCodeThree): @0x20,
++        @(GCKeyCodeFour): @0x21,
++        @(GCKeyCodeFive): @0x22,
++        @(GCKeyCodeSix): @0x23,
++        @(GCKeyCodeSeven): @0x24,
++        @(GCKeyCodeEight): @0x25,
++        @(GCKeyCodeNine): @0x26,
++        @(GCKeyCodeZero): @0x27,
++        @(GCKeyCodeReturnOrEnter): @0x28,
++        @(GCKeyCodeEscape): @0x29,
++        @(GCKeyCodeDeleteOrBackspace): @0x2a,
++        @(GCKeyCodeTab): @0x2b,
++        @(GCKeyCodeSpacebar): @0x2c,
++        @(GCKeyCodeHyphen): @0x2d,
++        @(GCKeyCodeEqualSign): @0x2e,
++        @(GCKeyCodeOpenBracket): @0x2f,
++        @(GCKeyCodeCloseBracket): @0x30,
++        @(GCKeyCodeBackslash): @0x31,
++        @(GCKeyCodeNonUSPound): @0x32,
++        @(GCKeyCodeSemicolon): @0x33,
++        @(GCKeyCodeQuote): @0x34,
++        @(GCKeyCodeGraveAccentAndTilde): @0x35,
++        @(GCKeyCodeComma): @0x36,
++        @(GCKeyCodePeriod): @0x37,
++        @(GCKeyCodeSlash): @0x38,
++        @(GCKeyCodeCapsLock): @0x39,
++        @(GCKeyCodeF1): @0x3a,
++        @(GCKeyCodeF2): @0x3b,
++        @(GCKeyCodeF3): @0x3c,
++        @(GCKeyCodeF4): @0x3d,
++        @(GCKeyCodeF5): @0x3e,
++        @(GCKeyCodeF6): @0x3f,
++        @(GCKeyCodeF7): @0x40,
++        @(GCKeyCodeF8): @0x41,
++        @(GCKeyCodeF9): @0x42,
++        @(GCKeyCodeF10): @0x43,
++        @(GCKeyCodeF11): @0x44,
++        @(GCKeyCodeF12): @0x45,
++        @(GCKeyCodePrintScreen): @0x46,
++        @(GCKeyCodeScrollLock): @0x47,
++        @(GCKeyCodePause): @0x48,
++        @(GCKeyCodeInsert): @0x49,
++        @(GCKeyCodeHome): @0x4a,
++        @(GCKeyCodePageUp): @0x4b,
++        @(GCKeyCodeDeleteForward): @0x4c,
++        @(GCKeyCodeEnd): @0x4d,
++        @(GCKeyCodePageDown): @0x4e,
++        @(GCKeyCodeRightArrow): @0x4f,
++        @(GCKeyCodeLeftArrow): @0x50,
++        @(GCKeyCodeDownArrow): @0x51,
++        @(GCKeyCodeUpArrow): @0x52,
++        @(GCKeyCodeKeypadNumLock): @0x53,
++        @(GCKeyCodeKeypadSlash): @0x54,
++        @(GCKeyCodeKeypadAsterisk): @0x55,
++        @(GCKeyCodeKeypadHyphen): @0x56,
++        @(GCKeyCodeKeypadPlus): @0x57,
++        @(GCKeyCodeKeypadEnter): @0x58,
++        @(GCKeyCodeKeypad1): @0x59,
++        @(GCKeyCodeKeypad2): @0x5a,
++        @(GCKeyCodeKeypad3): @0x5b,
++        @(GCKeyCodeKeypad4): @0x5c,
++        @(GCKeyCodeKeypad5): @0x5d,
++        @(GCKeyCodeKeypad6): @0x5e,
++        @(GCKeyCodeKeypad7): @0x5f,
++        @(GCKeyCodeKeypad8): @0x60,
++        @(GCKeyCodeKeypad9): @0x61,
++        @(GCKeyCodeKeypad0): @0x62,
++        @(GCKeyCodeKeypadPeriod): @0x63,
++        @(GCKeyCodeNonUSBackslash): @0x64,
++        @(GCKeyCodeApplication): @0x65,
++        @(GCKeyCodePower): @0x66,
++        @(GCKeyCodeKeypadEqualSign): @0x67,
++        @(GCKeyCodeF13): @0x68,
++        @(GCKeyCodeF14): @0x69,
++        @(GCKeyCodeF15): @0x6a,
++        @(GCKeyCodeF16): @0x6b,
++        @(GCKeyCodeF17): @0x6c,
++        @(GCKeyCodeF18): @0x6d,
++        @(GCKeyCodeF19): @0x6e,
++        @(GCKeyCodeF20): @0x6f,
++        @(GCKeyCodeInternational1): @0x87,
++        @(GCKeyCodeInternational2): @0x88,
++        @(GCKeyCodeInternational3): @0x89,
++        @(GCKeyCodeInternational4): @0x8a,
++        @(GCKeyCodeInternational5): @0x8b,
++        @(GCKeyCodeInternational6): @0x8c,
++        @(GCKeyCodeInternational7): @0x8d,
++        @(GCKeyCodeInternational8): @0x8e,
++        @(GCKeyCodeInternational9): @0x8f,
++        @(GCKeyCodeLANG1): @0x90,
++        @(GCKeyCodeLANG2): @0x91,
++        @(GCKeyCodeLANG3): @0x92,
++        @(GCKeyCodeLANG4): @0x93,
++        @(GCKeyCodeLANG5): @0x94,
++        @(GCKeyCodeLANG6): @0x95,
++        @(GCKeyCodeLANG7): @0x96,
++        @(GCKeyCodeLANG8): @0x97,
++        @(GCKeyCodeLANG9): @0x98,
++        @(GCKeyCodeLeftControl): @0xe0,
++        @(GCKeyCodeLeftShift): @0xe1,
++        @(GCKeyCodeLeftAlt): @0xe2,
++        @(GCKeyCodeLeftGUI): @0xe3,
++        @(GCKeyCodeRightControl): @0xe4,
++        @(GCKeyCodeRightShift): @0xe5,
++        @(GCKeyCodeRightAlt): @0xe6,
++        @(GCKeyCodeRightGUI): @0xe7
++    }; });
++    return map;
++}
++
++static void receiveHardware(GCKeyboardInput *input, GCKeyCode code, BOOL down) {
++    if (input != attachedInput || !vmBridge().isVMRunning) return;
++    NSNumber *usage = hardwareUsageMap()[@(code)];
++    if (!usage) return;
++    if (!canRouteHardware()) { releaseHardware(); return; }
++    NSUInteger key = usage.unsignedIntegerValue;
++    if ([heldKeys containsIndex:key] == down) return;
++    if (down) [heldKeys addIndex:key]; else [heldKeys removeIndex:key];
++    [vmBridge() sendKeyHid:(uint8_t)key down:down];
++}
++
++static void refreshKeyboard(void) {
++    GCKeyboardInput *input = GCKeyboard.coalescedKeyboard.keyboardInput;
++    if (input == attachedInput) return;
++    releaseHardware();
++    attachedInput.keyChangedHandler = nil;
++    attachedInput = input;
++    if (!heldKeys) heldKeys = [NSMutableIndexSet indexSet];
++    input.keyChangedHandler = ^(GCKeyboardInput *keyboard, GCDeviceButtonInput *button,
++                                GCKeyCode code, BOOL down) {
++        if (NSThread.isMainThread) receiveHardware(keyboard, code, down);
++        else dispatch_async(dispatch_get_main_queue(), ^{ receiveHardware(keyboard, code, down); });
++    };
++}
++
++static char fieldKey, requestedKey, queuedKey, manualKey;
++static BOOL inputRequested(UIView *canvas) {
++    return canvas && [objc_getAssociatedObject(canvas, &requestedKey) boolValue] &&
++           (!GCMouse.mice.count || [objc_getAssociatedObject(canvas, &manualKey) boolValue]);
++}
++
++// Only the proxy field should participate in UIKit's automatic focus selection.
++static BOOL canvasCanReceiveFocus(UIView *canvas, SEL cmd) { return NO; }
++static UIView *(*originalAccessory)(UIView *,SEL);
++static UIView *canvasAccessory(UIView *canvas, SEL cmd) {
++    return inputRequested(canvas) ? originalAccessory(canvas,cmd) : nil;
++}
++
++@interface AVMKeyboardField : UITextField <UITextFieldDelegate>
++@property(nonatomic, weak) UIView<UIKeyInput> *canvas;
++@end
++@implementation AVMKeyboardField
++// The canvas receives touch input while this field owns the system keyboard.
++- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event { return NO; }
++- (CGRect)caretRectForPosition:(UITextPosition *)position { return CGRectMake(0, 0, 0, 0); }
++- (BOOL)hasText { return YES; }
++- (BOOL)canBecomeFirstResponder { return inputRequested(self.canvas) && [super canBecomeFirstResponder]; }
++- (UIView *)inputAccessoryView { return self.canvas.inputAccessoryView; }
++- (BOOL)textField:(UITextField *)field shouldChangeCharactersInRange:(NSRange)range replacementString:(NSString *)text {
++    if (text.length) [self.canvas insertText:text];
++    else if (range.length) [self.canvas deleteBackward];
++    return NO;
++}
++- (BOOL)textFieldShouldReturn:(UITextField *)field {
++    [self.canvas insertText:@"\n"];
++    return NO;
++}
++- (void)deleteBackward { [self.canvas deleteBackward]; }
++- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
++    if (!attachedInput) { [super pressesBegan:presses withEvent:event]; return; }
++    for (UIPress *press in presses) if (!press.key) [super pressesBegan:[NSSet setWithObject:press] withEvent:event];
++}
++- (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
++    if (!attachedInput) { [super pressesEnded:presses withEvent:event]; return; }
++    for (UIPress *press in presses) if (!press.key) [super pressesEnded:[NSSet setWithObject:press] withEvent:event];
++}
++@end
++
++static void syncSession(UIView<UIKeyInput> *canvas) {
++    AVMKeyboardField *field = objc_getAssociatedObject(canvas, &fieldKey);
++    BOOL requested = inputRequested(canvas);
++    if (!requested || !canvas.window) {
++        if (field.isFirstResponder) [field resignFirstResponder];
++        field.hidden = YES;
++        return;
++    }
++    if (!canvas.window.isKeyWindow || canvas.window.windowScene.activationState != UISceneActivationStateForegroundActive) return;
++    if (!field) {
++        field = [[AVMKeyboardField alloc] init];
++        field.canvas = canvas;
++        field.delegate = field;
++        field.inputAssistantItem.leadingBarButtonGroups = @[];
++        field.inputAssistantItem.trailingBarButtonGroups = @[];
++        field.accessibilityLabel = @"Virtual machine keyboard input";
++        field.borderStyle = UITextBorderStyleNone;
++        field.opaque = NO;
++        field.backgroundColor = UIColor.clearColor;
++        field.textColor = UIColor.clearColor;
++        field.tintColor = UIColor.clearColor;
++        field.keyboardType = UIKeyboardTypeASCIICapable;
++        field.autocorrectionType = UITextAutocorrectionTypeNo;
++        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
++        field.spellCheckingType = UITextSpellCheckingTypeNo;
++        field.smartQuotesType = UITextSmartQuotesTypeNo;
++        field.smartDashesType = UITextSmartDashesTypeNo;
++        field.translatesAutoresizingMaskIntoConstraints = NO;
++        [canvas addSubview:field];
++        [NSLayoutConstraint activateConstraints:@[
++            [field.leadingAnchor constraintEqualToAnchor:canvas.safeAreaLayoutGuide.leadingAnchor constant:8],
++            [field.bottomAnchor constraintLessThanOrEqualToAnchor:canvas.safeAreaLayoutGuide.bottomAnchor constant:-4],
++            [field.widthAnchor constraintEqualToConstant:144],
++            [field.heightAnchor constraintEqualToConstant:36]
++        ]];
++        NSLayoutConstraint *above = [field.bottomAnchor constraintEqualToAnchor:canvas.keyboardLayoutGuide.topAnchor constant:-4];
++        above.priority = UILayoutPriorityDefaultHigh;
++        above.active = YES;
++        objc_setAssociatedObject(canvas, &fieldKey, field, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    }
++    field.hidden = NO;
++    [canvas layoutIfNeeded];
++    if (!field.isFirstResponder) [field becomeFirstResponder];
++}
++
++static void scheduleSession(UIView<UIKeyInput> *canvas) {
++    if (!canvas || [objc_getAssociatedObject(canvas, &queuedKey) boolValue]) return;
++    objc_setAssociatedObject(canvas, &queuedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    dispatch_async(dispatch_get_main_queue(), ^{
++        objc_setAssociatedObject(canvas, &queuedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++        syncSession(canvas);
++    });
++}
++
++static BOOL setRequest(UIView<UIKeyInput> *canvas, BOOL visible) {
++    if (canvas.window) sessionCanvas = canvas;
++    if (visible && GCMouse.mice.count && ![objc_getAssociatedObject(canvas, &manualKey) boolValue]) visible = NO;
++    if ([objc_getAssociatedObject(canvas, &requestedKey) boolValue] != visible) {
++        objc_setAssociatedObject(canvas, &requestedKey, @(visible), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++        scheduleSession(canvas);
++    }
++    return YES;
++}
++static BOOL openSession(UIView<UIKeyInput> *canvas, SEL cmd) { return setRequest(canvas, YES); }
++static BOOL closeSession(UIView<UIKeyInput> *canvas, SEL cmd) {
++    objc_setAssociatedObject(canvas, &manualKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    return setRequest(canvas, NO);
++}
++static void (*originalMove)(UIView *,SEL);
++static void moved(UIView<UIKeyInput> *canvas, SEL cmd) {
++    originalMove(canvas, cmd);
++    if (canvas.window) sessionCanvas = canvas;
++    else if (sessionCanvas == canvas) { releaseHardware(); sessionCanvas = nil; }
++    scheduleSession(canvas);
++}
++@interface AVMKeyboardInstaller : NSObject @end
++@implementation AVMKeyboardInstaller
+++ (void)load {
++    dispatch_async(dispatch_get_main_queue(), ^{ [self install:nil]; });
++    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(install:)
++        name:UIApplicationDidFinishLaunchingNotification object:nil];
++}
+++ (void)install:(NSNotification *)notification {
++    Class canvas = NSClassFromString(@"WindowsiOS.MetalCanvasUIView");
++    if (!canvas) canvas = objc_lookUpClass("_TtC10WindowsiOS17MetalCanvasUIView");
++    if (!canvas || originalMove) return;
++    extern void AVMInstallTouch(Class canvas);
++    AVMInstallTouch(canvas);
++    SEL move = @selector(didMoveToWindow);
++    Method m = class_getInstanceMethod(canvas, move);
++    originalMove = (void *)method_getImplementation(m);
++    class_replaceMethod(canvas, move, (IMP)moved, method_getTypeEncoding(m));
++    SEL canFocus = @selector(canBecomeFirstResponder), accessory = @selector(inputAccessoryView);
++    Method am = class_getInstanceMethod(canvas, accessory);
++    originalAccessory = (void *)method_getImplementation(am);
++    class_replaceMethod(canvas,accessory,(IMP)canvasAccessory,method_getTypeEncoding(am));
++    class_replaceMethod(canvas,canFocus,(IMP)canvasCanReceiveFocus,method_getTypeEncoding(class_getInstanceMethod(canvas,canFocus)));
++    SEL on = @selector(becomeFirstResponder), off = @selector(resignFirstResponder);
++    class_replaceMethod(canvas,on,(IMP)openSession,method_getTypeEncoding(class_getInstanceMethod(canvas,on)));
++    class_replaceMethod(canvas,off,(IMP)closeSession,method_getTypeEncoding(class_getInstanceMethod(canvas,off)));
++    refreshKeyboard();
++    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
++    for (NSString *name in @[GCMouseDidConnectNotification, GCMouseDidDisconnectNotification]) {
++        [nc addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
++            UIView<UIKeyInput> *view = (id)sessionCanvas;
++            if (!view) return;
++            if ([n.name isEqualToString:GCMouseDidConnectNotification] &&
++                ![objc_getAssociatedObject(view, &manualKey) boolValue]) setRequest(view, NO);
++            syncSession(view);
++            AVMKeyboardField *field = objc_getAssociatedObject(view, &fieldKey);
++            if (field.isFirstResponder) [field reloadInputViews];
++        }];
++    }
++    for (NSString *name in @[GCKeyboardDidConnectNotification, GCKeyboardDidDisconnectNotification,
++                             UIWindowDidBecomeKeyNotification, UISceneDidActivateNotification, UIApplicationDidBecomeActiveNotification]) {
++        [nc addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
++            refreshKeyboard();
++            scheduleSession((id)sessionCanvas);
++        }];
++    }
++    [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue
++                usingBlock:^(NSNotification *n) { releaseHardware(); }];
++
++}
++@end
++
++void AVMSetKeyboardRequested(id canvas, BOOL visible) { setRequest(canvas, visible); }
++
++static UIView *findCanvas(UIView *view, Class cls) {
++    if ([view isKindOfClass:cls]) return view;
++    for (UIView *child in view.subviews) {
++        UIView *found = findCanvas(child, cls);
++        if (found) return found;
++    }
++    return nil;
++}
++__attribute__((visibility("default")))
++void AVMToolbarKeyboard(BOOL visible) {
++    UIView *canvas = sessionCanvas;
++    if (!canvas.window.isKeyWindow) {
++        canvas = nil;
++        Class cls = NSClassFromString(@"WindowsiOS.MetalCanvasUIView");
++        if (!cls) cls = objc_lookUpClass("_TtC10WindowsiOS17MetalCanvasUIView");
++        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
++            if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
++            for (UIWindow *win in ((UIWindowScene *)scene).windows) {
++                if (win.isKeyWindow) canvas = findCanvas(win, cls);
++                if (canvas) break;
++            }
++            if (canvas) break;
++        }
++    }
++    if (canvas) {
++        objc_setAssociatedObject(canvas, &manualKey, @(visible), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++        setRequest((id)canvas, visible);
++        syncSession((id)canvas);
++    }
++}
+diff --git a/ios/Sources/Native/AVMTouch.m b/ios/Sources/Native/AVMTouch.m
+new file mode 100644
+index 0000000..f3bc789
+--- /dev/null
++++ b/ios/Sources/Native/AVMTouch.m
+@@ -0,0 +1,101 @@
++#import <UIKit/UIKit.h>
++#import <objc/runtime.h>
++#import "winios_bridge.h"
++#include "winvirt.h"
++extern HvWinVirt *hv_winvm_board(void);
++
++// A touch keeps its slot until lift, even when the order of UIKit's NSSet changes.
++static __strong UITouch *slots[HV_TOUCH_POINTS];
++static HvTouchFrame frame;
++static __weak UIView *owner;
++static char swallowedKey;
++typedef void (*TouchIMP)(UIView *, SEL, NSSet *, UIEvent *);
++static TouchIMP previousTouch[4];
++static SEL touchNames[4];
++
++static WinIOSBridge *touchBridge(void) {
++    return [(Class)NSClassFromString(@"WinIOSBridge") shared];
++}
++static void submitFrame(void) {
++    if (!touchBridge().isVMRunning) return;
++    HvWinVirt *board = hv_winvm_board();
++    if (board) hv_xhci_touch(board->usb, &frame);
++}
++static void releaseContacts(void) {
++    if (frame.mask) {
++        frame.mask = 0;
++        frame.time = (uint16_t)((uint64_t)(NSProcessInfo.processInfo.systemUptime * 10000) & 65535);
++        submitFrame();
++    }
++    for (unsigned i=0; i<HV_TOUCH_POINTS; ++i) slots[i] = nil;
++    owner = nil;
++}
++static CGRect guestRectangle(UIView *view) {
++    CGSize fb = CGSizeMake(touchBridge().framebufferWidth, touchBridge().framebufferHeight);
++    CGRect r = view.bounds;
++    if (fb.width <= 0 || fb.height <= 0) return r;
++    CGFloat fit = MIN(r.size.width / fb.width, r.size.height / fb.height);
++    CGSize size = CGSizeMake(fb.width * fit, fb.height * fit);
++    return CGRectMake(CGRectGetMidX(r)-size.width/2, CGRectGetMidY(r)-size.height/2, size.width, size.height);
++}
++static uint16_t coordinate(CGFloat distance, CGFloat length) {
++    return (uint16_t)(32767 * MIN(1, MAX(0, distance / MAX(1,length))) + 0.5);
++}
++static BOOL enabled(void) {
++    return [NSUserDefaults.standardUserDefaults boolForKey:@"winios.directTouch"];
++}
++static void routeTouches(UIView *view, SEL selector, NSSet<UITouch *> *touches, UIEvent *event) {
++    unsigned phase = 0;
++    while (phase < 4 && touchNames[phase] != selector) ++phase;
++    if (phase == 4) return;
++    if (owner && owner != view) releaseContacts();
++    BOOL native = enabled();
++    if (!native && frame.mask) releaseContacts();
++    CGRect r = guestRectangle(view);
++    NSMutableSet *pass = [NSMutableSet set];
++    BOOL changed = NO;
++    for (UITouch *t in touches) {
++        CGPoint p = [t locationInView:view];
++        if (phase == 0 && native && t.type == UITouchTypeDirect) {
++            objc_setAssociatedObject(t, &swallowedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++            if (CGRectContainsPoint(r, p)) {
++                unsigned i=0;
++                while (i<HV_TOUCH_POINTS && slots[i]) ++i;
++                if (i<HV_TOUCH_POINTS) { slots[i]=t; frame.mask |= 1u<<i; owner=view; }
++            }
++        }
++        if (!objc_getAssociatedObject(t,&swallowedKey)) { [pass addObject:t]; continue; }
++        for (unsigned i=0; i<HV_TOUCH_POINTS; ++i) {
++            if (slots[i]!=t) continue;
++            if (phase >= 2) { frame.mask &= ~(1u<<i); slots[i]=nil; }
++            else {
++                frame.x[i]=coordinate(p.x-CGRectGetMinX(r),CGRectGetWidth(r));
++                frame.y[i]=coordinate(p.y-CGRectGetMinY(r),CGRectGetHeight(r));
++            }
++            changed=YES;
++            break;
++        }
++        if (phase >= 2) objc_setAssociatedObject(t,&swallowedKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    }
++    if (changed) {
++        frame.time=(uint16_t)((uint64_t)(event.timestamp*10000) & 65535);
++        submitFrame();
++    }
++    if (pass.count) previousTouch[phase](view,selector,pass,event);
++}
++void AVMInstallTouch(Class canvas) {
++    touchNames[0]=@selector(touchesBegan:withEvent:);
++    touchNames[1]=@selector(touchesMoved:withEvent:);
++    touchNames[2]=@selector(touchesEnded:withEvent:);
++    touchNames[3]=@selector(touchesCancelled:withEvent:);
++    for (unsigned i=0;i<4;++i) {
++        Method m=class_getInstanceMethod(canvas,touchNames[i]);
++        previousTouch[i]=(TouchIMP)method_getImplementation(m);
++        class_replaceMethod(canvas,touchNames[i],(IMP)routeTouches,method_getTypeEncoding(m));
++    }
++    NSNotificationCenter *nc=NSNotificationCenter.defaultCenter;
++    [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue
++                usingBlock:^(NSNotification *n){ releaseContacts(); }];
++    [nc addObserverForName:NSUserDefaultsDidChangeNotification object:nil queue:NSOperationQueue.mainQueue
++                usingBlock:^(NSNotification *n){ if (!enabled()) releaseContacts(); }];
++}

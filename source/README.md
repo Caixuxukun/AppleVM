@@ -1,6 +1,6 @@
 # Source of the app in the Releases
 
-`windowsios-full.patch` is the complete source change of `AppleVM-unsigned.ipa` relative to
+`windowsios-full.patch` is the complete source change of `AppleVM-multitouch-v9-unsigned.ipa` relative to
 [WindowsiOS](https://github.com/ammaarreshi/WindowsiOS) commit `0071d69` (GPL-2.0-or-later):
 
 ```bash
